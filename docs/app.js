@@ -161,7 +161,9 @@ async function refresh() {
       sb.from('picks').select('*').eq('season', S.season).eq('week', S.week),
       sb.from('tiebreakers').select('*').eq('season', S.season).eq('week', S.week),
       sb.rpc('week_pick_counts', { p_season: S.season, p_week: S.week }),
-      sb.from('results_all').select('*').eq('season', S.season),
+      sb.from('results_all')
+        .select('user_id,game_id,week,kickoff,side,is_gold,picked_spread,result,clv,missed,points')
+        .eq('season', S.season),
       sb.from('season_standings').select('*').eq('season', S.season),
       sb.from('weekly_results').select('*').eq('season', S.season),
       sb.from('week_winners').select('*').eq('season', S.season),
@@ -171,14 +173,32 @@ async function refresh() {
     S.games = games.data; S.picks = picks.data; S.tiebreaks = tiebreaks.data; S.counts = counts.data; S.results = results.data;
     S.standings = standings.data; S.weekly = weekly.data; S.winners = winners.data; S.weekStatus = weekStatus.data;
     render();
+    startAutoRefresh();
   } catch (e) { console.error(e); toast(friendly(e), true); }
   finally { $('#refresh').disabled = false; }
 }
 
-let autoTimer;
+// How often to auto-refresh, in ms. Polling every minute year-round pulled
+// the whole season's results ~1440x a day per open tab and blew Supabase's
+// egress quota, which restricts the project and breaks sign-in. Only poll
+// fast when scores are actually moving.
+const LIVE_MS = 60_000, SOON_MS = 5 * 60_000, IDLE_MS = 30 * 60_000;
+
+function refreshInterval() {
+  const games = S.games || [];
+  if (!games.length) return IDLE_MS;
+  if (games.some(g => kicked(g) && g.status !== 'final')) return LIVE_MS;  // in progress
+  if (games.some(g => g.status !== 'final')) return SOON_MS;               // week not done
+  return IDLE_MS;                                                          // all final
+}
+
+let autoTimer, autoMs = 0;
 function startAutoRefresh() {
+  const ms = refreshInterval();
+  if (ms === autoMs && autoTimer) return;   // cadence unchanged — let it run
   clearInterval(autoTimer);
-  autoTimer = setInterval(() => { if (document.visibilityState === 'visible') refresh(); }, 60_000);
+  autoMs = ms;
+  autoTimer = setInterval(() => { if (document.visibilityState === 'visible') refresh(); }, ms);
 }
 
 // ---------------------------------------------------------------- actions
