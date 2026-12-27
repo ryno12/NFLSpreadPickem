@@ -156,21 +156,24 @@ async function boot() {
 async function refresh() {
   $('#refresh').disabled = true;
   try {
-    const [games, picks, tiebreaks, counts, results, standings, weekly, winners, weekStatus] = await Promise.all([
+    const [games, picks, tiebreaks, counts, results, pstats, standings, weekly, winners, weekStatus] = await Promise.all([
       sb.from('games').select('*').eq('season', S.season).eq('week', S.week).order('kickoff'),
       sb.from('picks').select('*').eq('season', S.season).eq('week', S.week),
       sb.from('tiebreakers').select('*').eq('season', S.season).eq('week', S.week),
       sb.rpc('week_pick_counts', { p_season: S.season, p_week: S.week }),
+      // Week-scoped: the season-wide aggregates now come from
+      // player_season_stats instead of being reduced in the browser.
       sb.from('results_all')
-        .select('user_id,game_id,week,kickoff,side,is_gold,picked_spread,result,clv,missed,points')
-        .eq('season', S.season),
+        .select('user_id,game_id,week,result,missed')
+        .eq('season', S.season).eq('week', S.week),
+      sb.from('player_season_stats').select('*').eq('season', S.season),
       sb.from('season_standings').select('*').eq('season', S.season),
       sb.from('weekly_results').select('*').eq('season', S.season),
       sb.from('week_winners').select('*').eq('season', S.season),
       sb.from('week_status').select('*').eq('season', S.season),
     ]);
-    for (const r of [games, picks, tiebreaks, counts, results, standings, weekly, winners, weekStatus]) if (r.error) throw r.error;
-    S.games = games.data; S.picks = picks.data; S.tiebreaks = tiebreaks.data; S.counts = counts.data; S.results = results.data;
+    for (const r of [games, picks, tiebreaks, counts, results, pstats, standings, weekly, winners, weekStatus]) if (r.error) throw r.error;
+    S.games = games.data; S.picks = picks.data; S.tiebreaks = tiebreaks.data; S.counts = counts.data; S.results = results.data; S.pstats = pstats.data;
     S.standings = standings.data; S.weekly = weekly.data; S.winners = winners.data; S.weekStatus = weekStatus.data;
     render();
     startAutoRefresh();
@@ -496,37 +499,28 @@ function renderSplits() {
 
 // ---------------------------------------------------------------- stats
 function playerStats(userId) {
-  const rows = S.results.filter(r => r.user_id === userId && r.result).sort((a, b) => new Date(a.kickoff) - new Date(b.kickoff));
-  const picked = rows.filter(r => !r.missed);
-  const wins = picked.filter(r => r.result === 'win').length;
-  const losses = picked.filter(r => r.result === 'loss').length;
-  const pushes = picked.filter(r => r.result === 'push').length;
-  const clvRows = picked.filter(r => r.clv !== null);
-  const avgClv = clvRows.length ? clvRows.reduce((a, r) => a + Number(r.clv), 0) / clvRows.length : null;
-  const beatClose = clvRows.filter(r => Number(r.clv) > 0).length;
-  const favs = picked.filter(r => Number(r.picked_spread) < 0).length;
-  const dogs = picked.filter(r => Number(r.picked_spread) > 0).length;
-  const home = picked.filter(r => r.side === 'home').length;
-  const golds = picked.filter(r => r.is_gold);
-  const goldW = golds.filter(r => r.result === 'win').length;
-  const missed = rows.filter(r => r.missed).length;
+  // Scalars come straight from player_season_stats -- one row per player,
+  // computed in Postgres. This used to reduce the whole season's rows in
+  // the browser, which meant re-downloading all of them every refresh.
+  const s = (S.pstats || []).find(r => r.user_id === userId) || {};
+  const n = v => Number(v || 0);
 
-  // streaks (pushes ignored, missed picks count as losses)
-  let cur = { type: null, n: 0 }, longW = 0, longL = 0, run = { type: null, n: 0 };
-  for (const r of rows) {
-    if (r.result === 'push') continue;
-    const t = r.result === 'win' ? 'W' : 'L';
-    run = run.type === t ? { type: t, n: run.n + 1 } : { type: t, n: 1 };
-    if (t === 'W') longW = Math.max(longW, run.n); else longL = Math.max(longL, run.n);
-    cur = run;
-  }
-  // best / worst week by win%
+  // best / worst week by win%  (weekly_results is already small)
   const byWeek = S.weekly.filter(w => w.user_id === userId && (w.wins + w.losses) >= 5);
   const best = byWeek.slice().sort((a, b) => (b.wins / (b.wins + b.losses)) - (a.wins / (a.wins + a.losses)))[0];
   const worst = byWeek.slice().sort((a, b) => (a.wins / (a.wins + a.losses)) - (b.wins / (b.wins + b.losses)))[0];
   const weeksWon = S.winners.filter(w => w.user_id === userId && w.outcome === 'won').length;
 
-  return { rows, picked: picked.length, wins, losses, pushes, avgClv, beatClose, clvN: clvRows.length, favs, dogs, home, golds: golds.length, goldW, missed, cur, longW, longL, best, worst, weeksWon };
+  return {
+    picked: n(s.picked), wins: n(s.wins), losses: n(s.losses), pushes: n(s.pushes),
+    avgClv: s.avg_clv === null || s.avg_clv === undefined ? null : Number(s.avg_clv),
+    beatClose: n(s.beat_close), clvN: n(s.clv_n),
+    favs: n(s.favs), dogs: n(s.dogs), home: n(s.home),
+    golds: n(s.golds), goldW: n(s.gold_wins), missed: n(s.missed),
+    cur: { type: s.current_type || null, n: n(s.current_n) },
+    longW: n(s.longest_win), longL: n(s.longest_loss),
+    best, worst, weeksWon,
+  };
 }
 
 function badges(s) {

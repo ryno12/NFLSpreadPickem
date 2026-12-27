@@ -608,7 +608,96 @@ returns int language sql security definer set search_path = public as $$
 $$;
 revoke all on function public.freeze_closing_lines() from public, anon, authenticated;
 
+-- Season-long per-player aggregates, computed in the database.
+--
+-- WHY: the app used to pull every row of results_all (448 rows / 276 kB by
+-- week 17, and growing every week of the season) on every 60s refresh, only
+-- to reduce it to the scalars below in the browser. That re-download
+-- exhausted the project's egress quota and got the project restricted.
+-- This returns one row per player instead -- under 400 bytes each, and flat
+-- for the whole season.
+--
+-- security_invoker: RLS on picks still applies, so this exposes exactly what
+-- results_all already did. Every row feeding it is a final game, so both
+-- players are visible to each other here, as they were before.
+--
+-- Streaks order by (kickoff, game_id). The browser version ordered by
+-- kickoff alone, which left games in the same time slot in whatever order
+-- PostgREST returned them -- so the longest-streak figure could change
+-- between refreshes on identical data. This ordering is deterministic.
+create or replace view public.player_season_stats
+with (security_invoker = true) as
+with r as (
+  select season, user_id, game_id, kickoff, side, is_gold,
+         picked_spread, result, clv, missed
+    from public.results_all
+   where result is not null
+),
+seq as (
+  select season, user_id, kickoff, game_id,
+         case when result = 'win' then 'W' else 'L' end as t
+    from r
+   where result <> 'push'
+),
+isl as (
+  select season, user_id, t,
+         row_number() over (partition by season, user_id order by kickoff, game_id) as rn,
+         row_number() over (partition by season, user_id order by kickoff, game_id)
+       - row_number() over (partition by season, user_id, t order by kickoff, game_id) as grp
+    from seq
+),
+runs as (
+  select season, user_id, t, grp, count(*)::int as n, max(rn) as last_rn
+    from isl
+   group by season, user_id, t, grp
+),
+streaks as (
+  select season, user_id,
+         coalesce(max(n) filter (where t = 'W'), 0) as longest_win,
+         coalesce(max(n) filter (where t = 'L'), 0) as longest_loss,
+         (array_agg(t order by last_rn desc))[1] as current_type,
+         (array_agg(n order by last_rn desc))[1] as current_n
+    from runs
+   group by season, user_id
+),
+agg as (
+  select season, user_id,
+    count(*) filter (where not missed)::int                                as picked,
+    count(*) filter (where not missed and result = 'win')::int             as wins,
+    count(*) filter (where not missed and result = 'loss')::int            as losses,
+    count(*) filter (where not missed and result = 'push')::int            as pushes,
+    avg(clv) filter (where not missed and clv is not null)                 as avg_clv,
+    count(*) filter (where not missed and clv is not null)::int            as clv_n,
+    count(*) filter (where not missed and clv > 0)::int                    as beat_close,
+    count(*) filter (where not missed and picked_spread < 0)::int          as favs,
+    count(*) filter (where not missed and picked_spread > 0)::int          as dogs,
+    count(*) filter (where not missed and side = 'home')::int              as home,
+    count(*) filter (where not missed and is_gold)::int                    as golds,
+    count(*) filter (where not missed and is_gold and result = 'win')::int as gold_wins,
+    count(*) filter (where missed)::int                                    as missed_picks
+  from r
+ group by season, user_id
+)
+select a.season, a.user_id,
+       a.picked, a.wins, a.losses, a.pushes,
+       a.avg_clv, a.clv_n, a.beat_close,
+       a.favs, a.dogs, a.home,
+       a.golds, a.gold_wins,
+       a.missed_picks as missed,
+       coalesce(s.longest_win, 0)  as longest_win,
+       coalesce(s.longest_loss, 0) as longest_loss,
+       s.current_type,
+       coalesce(s.current_n, 0)    as current_n
+  from agg a
+  left join streaks s using (season, user_id);
+
 grant select on public.pick_results, public.results_all, public.week_status,
                 public.weekly_results, public.week_winners, public.week_tiebreak,
-                public.season_standings
+                public.season_standings, public.player_season_stats
   to authenticated;
+
+-- Supabase's default privileges re-grant every new object in `public` to
+-- anon, and this view is created after the blanket revoke above, so it
+-- needs its own. (anon is already blocked a level down at results_all;
+-- this just keeps the posture explicit.)
+revoke all on public.player_season_stats from anon;
