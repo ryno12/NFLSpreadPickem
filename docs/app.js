@@ -54,6 +54,12 @@ function tiebreakGameId() {
 }
 const myTiebreak = (gameId) => S.tiebreaks.find(t => t.game_id === gameId && t.user_id === S.user.id);
 
+// Typed-but-not-yet-saved tiebreaker scores, keyed by game id. Every refresh
+// rebuilds the board from scratch, so without somewhere to keep them, anything
+// half-typed is thrown away -- which silently ate a real week 16 prediction
+// while a game was live and the board was redrawing every 60 seconds.
+const tbDraft = new Map();
+
 const maxWeek = () => {
   const open = S.weekStatus.map(w => w.week);
   return open.length ? Math.max(...open) : Math.min(S.thisWeek ?? 18, 18);
@@ -201,7 +207,13 @@ function startAutoRefresh() {
   if (ms === autoMs && autoTimer) return;   // cadence unchanged — let it run
   clearInterval(autoTimer);
   autoMs = ms;
-  autoTimer = setInterval(() => { if (document.visibilityState === 'visible') refresh(); }, ms);
+  autoTimer = setInterval(() => {
+    if (document.visibilityState !== 'visible') return;
+    // Never redraw the board out from under someone mid-entry: rebuilding the
+    // list drops the focused field, which on a phone closes the number pad.
+    if (document.activeElement?.classList.contains('tbin')) return;
+    refresh();
+  }, ms);
 }
 
 // ---------------------------------------------------------------- actions
@@ -246,6 +258,7 @@ async function saveTiebreak(game, away, home) {
         home_score: home, away_score: away },
       { onConflict: 'user_id,game_id' });
     if (error) throw error;
+    tbDraft.delete(game.id);   // saved -- the row is the truth again
     toast(`Tiebreaker saved — ${short(game.away_team)} ${away}, ${short(game.home_team)} ${home}`);
     await refresh();
   } catch (e) { toast(friendly(e), true); refresh(); }
@@ -325,12 +338,18 @@ function tiebreakBlock(g, locked) {
     el('span', { class: 'small' }, 'Only used if the week ends tied')));
 
   if (!locked) {
+    // Seed from the draft, not the saved row, so a refresh that lands mid-typing
+    // redraws what you actually have in the boxes.
+    const draft = tbDraft.get(g.id) || {};
+    const stash = (k, v) => tbDraft.set(g.id, { ...(tbDraft.get(g.id) || {}), [k]: v });
     const away = el('input', { class: 'tbin', type: 'number', min: '0', max: '199',
       inputmode: 'numeric', placeholder: short(g.away_team),
-      value: mine ? String(mine.away_score) : '' });
+      value: draft.away ?? (mine ? String(mine.away_score) : ''),
+      oninput: e => stash('away', e.target.value) });
     const home = el('input', { class: 'tbin', type: 'number', min: '0', max: '199',
       inputmode: 'numeric', placeholder: short(g.home_team),
-      value: mine ? String(mine.home_score) : '' });
+      value: draft.home ?? (mine ? String(mine.home_score) : ''),
+      oninput: e => stash('home', e.target.value) });
     const save = el('button', { class: 'tbsave', onclick: () =>
       saveTiebreak(g, parseInt(away.value, 10), parseInt(home.value, 10)) }, mine ? 'Update' : 'Save');
     wrap.append(el('div', { class: 'tbrow' },
